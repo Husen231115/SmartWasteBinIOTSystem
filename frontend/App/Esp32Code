@@ -1,0 +1,146 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ESP32Servo.h>
+
+// Wi‑Fi credentials
+const char* ssid = "";
+const char* password = "";
+
+// Backend config
+const char* serverHost = ""; // your backend IP
+const int serverPort = 4000;
+const char* serverPath = "/bins/update";
+
+// Bin setup
+const String BIN_ID = "";
+const int BIN_HEIGHT_CM = 15;
+const unsigned long LID_OPEN_DURATION = 4000;
+
+// Pins
+#define TRIG_LID 12
+#define ECHO_LID 13
+#define TRIG_LEVEL 4
+#define ECHO_LEVEL 5
+#define SERVO_PIN 14
+
+Servo lidServo;
+bool lidIsOpen = false;
+unsigned long lidOpenTime = 0;
+
+void reconnectWiFi() {
+  Serial.println("[WIFI] Reconnecting...");
+  WiFi.disconnect();
+  WiFi.reconnect();
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
+    delay(500);
+    Serial.print(".");
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n✅ Reconnected! IP: " + WiFi.localIP().toString());
+  } else {
+    Serial.println("\n❌ Reconnect failed.");
+  }
+}
+
+long getDistanceCM(int trigPin, int echoPin) {
+  digitalWrite(trigPin, LOW); delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH); delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+  long duration = pulseIn(echoPin, HIGH, 30000);
+  if (duration == 0) {
+    Serial.println("[SENSOR] Timeout pin " + String(trigPin));
+    return -1;
+  }
+  return duration * 0.034 / 2;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  pinMode(TRIG_LID, OUTPUT);
+  pinMode(ECHO_LID, INPUT);
+  pinMode(TRIG_LEVEL, OUTPUT);
+  pinMode(ECHO_LEVEL, INPUT);
+
+  lidServo.attach(SERVO_PIN);
+  lidServo.write(0);
+  Serial.println("[INIT] Servo ready, lid closed");
+
+  WiFi.begin(ssid, password);
+  Serial.print("[WIFI] Connecting to " + String(ssid));
+  int retries = 0;
+  while (WiFi.status() != WL_CONNECTED && retries < 20) {
+    delay(500);
+    Serial.print(".");
+    retries++;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n✅ Connected! IP: " + WiFi.localIP().toString());
+  } else {
+    Serial.println("\n❌ Wi-Fi failed.");
+  }
+}
+
+void loop() {
+  if (WiFi.status() != WL_CONNECTED) {
+    reconnectWiFi();
+    if (WiFi.status() != WL_CONNECTED) {
+      delay(15000);
+      return;
+    }
+  }
+
+  unsigned long now = millis();
+  long lidDist = getDistanceCM(TRIG_LID, ECHO_LID);
+  Serial.printf("[LID] %ld cm\n", lidDist);
+  if (lidDist > 0 && lidDist < 20) {
+    if (!lidIsOpen) {
+      lidServo.write(120);
+      lidIsOpen = true;
+      Serial.println("[LID] Opened");
+    }
+    lidOpenTime = now;
+  }
+  if (lidIsOpen && now - lidOpenTime >= LID_OPEN_DURATION) {
+    lidServo.write(0);
+    lidIsOpen = false;
+    Serial.println("[LID] Closed");
+  }
+
+  long lvlDist = getDistanceCM(TRIG_LEVEL, ECHO_LEVEL);
+  int fillLevel = -1;
+  Serial.printf("[FILL] %ld cm\n", lvlDist);
+  if (lvlDist > 0 && lvlDist <= BIN_HEIGHT_CM) {
+    fillLevel = map(constrain(lvlDist, 0, BIN_HEIGHT_CM),
+                    BIN_HEIGHT_CM, 0, 0, 100);
+    Serial.printf("[FILL] %d%%\n", fillLevel);
+  } else {
+    Serial.println("[FILL] Sensor error");
+  }
+
+  if (fillLevel >= 0) {
+    HTTPClient http;
+    String url = String("http://") + serverHost + ":" + serverPort + serverPath;
+    String payload = "{\"bin_id\":\"" + BIN_ID + "\",\"fill_level\":" + fillLevel + "}";
+
+    Serial.println("[HTTP] POST to " + url);
+    Serial.println("[HTTP] Payload: " + payload);
+
+    http.begin(url);
+    http.addHeader("Content-Type", "application/json");
+
+    int code = http.POST(payload);
+    if (code > 0) {
+      Serial.printf("[HTTP] Code %d, resp: %s\n",
+                    code, http.getString().c_str());
+    } else {
+      Serial.printf("[HTTP] Failed code: %d, err: %s\n",
+                    code, http.errorToString(code).c_str());
+    }
+    http.end();
+  }
+
+  delay(5000); // wait before next cycle
+}
